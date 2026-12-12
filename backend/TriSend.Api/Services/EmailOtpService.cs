@@ -45,8 +45,8 @@ public sealed class EmailOtpService(IConfiguration configuration, ResendEmailSen
         await using(var ticket=new NpgsqlCommand("insert into auth_login_tickets(code,user_id,app_id,role,expires_at_utc) values(@code,@user,@app,'BullionIQ',@expires)",db,tx)){ticket.Parameters.AddWithValue("code",ticketCode);ticket.Parameters.AddWithValue("user",userId);ticket.Parameters.AddWithValue("app",appId);ticket.Parameters.AddWithValue("expires",DateTimeOffset.UtcNow.AddMinutes(2));await ticket.ExecuteNonQueryAsync(ct);}
         await tx.CommitAsync(ct);return ticketCode;
     }
-    private void ValidateApp(string appId){var allowed=configuration.GetSection("Auth:EmailOtp:AllowedApps").Get<string[]>()??[];if(string.IsNullOrWhiteSpace(appId)||!allowed.Contains(appId,StringComparer.Ordinal))throw new AuthException("invalid_app","Email OTP is not enabled for this application.",400);}
-    private static void ValidateEmail(string email){if(email.Length is <5 or >320||!System.Net.Mail.MailAddress.TryCreate(email,out var parsed)||!string.Equals(parsed.Address,email,StringComparison.OrdinalIgnoreCase))throw new AuthException("invalid_email","Enter a valid email address.",400);}
+    private void ValidateApp(string appId){var allowed=configuration.GetSection("Auth:EmailOtp:AllowedApps").Get<string[]>()??[];if(AssetForgeOAuth.IsApp(appId)||string.IsNullOrWhiteSpace(appId)||!allowed.Contains(appId,StringComparer.Ordinal))throw new AuthException("invalid_app","Email OTP is not enabled for this application.",400);}
+    private static void ValidateEmail(string email){if(AssetForgeOAuth.IsInternalEmail(email)||email.Length is <5 or >320||!System.Net.Mail.MailAddress.TryCreate(email,out var parsed)||!string.Equals(parsed.Address,email,StringComparison.OrdinalIgnoreCase))throw new AuthException("invalid_email","Enter a valid email address.",400);}
     private static string NormalizeEmail(string? email)=>(email??string.Empty).Trim().ToLowerInvariant();
     private static string HashOtp(string pepper,string email,string appId,string otp)=>Convert.ToHexString(HMACSHA256.HashData(Encoding.UTF8.GetBytes(pepper),Encoding.UTF8.GetBytes($"{appId}\n{email}\n{otp}")));
 }

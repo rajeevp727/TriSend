@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.IdentityModel.Tokens;
 using Npgsql;
+using NpgsqlTypes;
 using TriSend.Api.Data;
 
 namespace TriSend.Api.Services;
@@ -25,10 +26,19 @@ public sealed class AuthService
         new(PostgresConnectionFactory.GetConnectionString(_configuration)
             ?? throw new InvalidOperationException("Postgres database configuration is required."));
 
-    public async Task<string> CreateLoginUrlAsync(string provider, string appId, string role, string redirectUri, CancellationToken ct)
+    public async Task<string> CreateLoginUrlAsync(string provider, string appId, string role, string redirectUri, CancellationToken ct,
+        string? appState = null, string? appChallenge = null)
     {
         ValidateProvider(provider);
-        ValidateRedirect(appId, redirectUri);
+        var isAssetForge = AssetForgeOAuth.IsApp(appId);
+        if (isAssetForge)
+            ValidateAssetForgeStart(appId, role, redirectUri, appState, appChallenge);
+        else
+        {
+            ValidateRedirect(appId, redirectUri);
+            if (appState is not null || appChallenge is not null)
+                throw new AuthException("invalid_app_binding", "App binding is not enabled for this application.", 400);
+        }
 
         var state = RandomToken(48);
         var verifier = RandomToken(64);
@@ -37,8 +47,8 @@ public sealed class AuthService
         await using var db = CreateConnection();
         await db.OpenAsync(ct);
         await using var command = new NpgsqlCommand("""
-            insert into auth_requests(state,provider,role,app_id,redirect_uri,code_verifier,expires_at_utc)
-            values(@state,@provider,@role,@app,@redirect,@verifier,@expires)
+            insert into auth_requests(state,provider,role,app_id,redirect_uri,code_verifier,expires_at_utc,app_state,app_challenge)
+            values(@state,@provider,@role,@app,@redirect,@verifier,@expires,@appState,@appChallenge)
             """, db);
         command.Parameters.AddWithValue("state", state);
         command.Parameters.AddWithValue("provider", provider.ToLowerInvariant());
@@ -47,6 +57,8 @@ public sealed class AuthService
         command.Parameters.AddWithValue("redirect", redirectUri);
         command.Parameters.AddWithValue("verifier", verifier);
         command.Parameters.AddWithValue("expires", DateTimeOffset.UtcNow.AddMinutes(10));
+        command.Parameters.AddWithValue("appState", NpgsqlDbType.Varchar, (object?)appState ?? DBNull.Value);
+        command.Parameters.AddWithValue("appChallenge", NpgsqlDbType.Varchar, (object?)appChallenge ?? DBNull.Value);
         await command.ExecuteNonQueryAsync(ct);
 
         var clientId = _configuration[$"Auth:{ProviderName(provider)}:ClientId"]
@@ -76,15 +88,17 @@ public sealed class AuthService
 
     public async Task<string> CompleteOAuthAsync(string provider, string code, string state, CancellationToken ct)
     {
+        ValidateProvider(provider);
         await using var db = CreateConnection();
         await db.OpenAsync(ct);
 
         await using var request = new NpgsqlCommand("""
-            select provider,role,app_id,redirect_uri,code_verifier
-            from auth_requests
-            where state=@state and expires_at_utc > now()
+            delete from auth_requests
+            where state=@state and provider=@provider and expires_at_utc > now()
+            returning provider,role,app_id,redirect_uri,code_verifier,app_state,app_challenge
             """, db);
         request.Parameters.AddWithValue("state", state);
+        request.Parameters.AddWithValue("provider", provider);
         await using var reader = await request.ExecuteReaderAsync(ct);
         if (!await reader.ReadAsync(ct))
             throw new AuthException("invalid_state", "The sign-in request is invalid or expired.", 400);
@@ -94,47 +108,61 @@ public sealed class AuthService
         var appId = reader.GetString(2);
         var redirectUri = reader.GetString(3);
         var verifier = reader.GetString(4);
+        var appState = reader.IsDBNull(5) ? null : reader.GetString(5);
+        var appChallenge = reader.IsDBNull(6) ? null : reader.GetString(6);
         await reader.CloseAsync();
 
-        if (!string.Equals(provider, storedProvider, StringComparison.OrdinalIgnoreCase))
+        if (!string.Equals(provider, storedProvider, StringComparison.Ordinal))
             throw new AuthException("invalid_state", "The sign-in provider does not match.", 400);
 
         var callbackBase = (_configuration["Auth:PublicBaseUrl"] ?? "").TrimEnd('/');
         var oauthRedirectUri = $"{callbackBase}/auth/{provider.ToLowerInvariant()}/callback";
+        var isAssetForge = AssetForgeOAuth.IsApp(appId);
+        if (isAssetForge)
+            ValidateAssetForgeStart(appId, role, redirectUri, appState, appChallenge);
         var accessToken = await ExchangeProviderCodeAsync(provider, code, oauthRedirectUri, verifier, ct);
-        var profile = await GetProfileAsync(provider, accessToken, ct);
-        var userId = await UpsertUserAsync(db, profile, provider, ct);
-        var effectiveRole = await GetOrCreateAppRoleAsync(db, userId, appId, role, ct);
-
-        await using var deleteRequest = new NpgsqlCommand("delete from auth_requests where state=@state", db);
-        deleteRequest.Parameters.AddWithValue("state", state);
-        await deleteRequest.ExecuteNonQueryAsync(ct);
+        var profile = await GetProfileAsync(provider, accessToken, ct, emailRequired: !isAssetForge);
+        Guid userId;
+        string effectiveRole;
+        if (isAssetForge)
+            (userId, effectiveRole) = await GetAssetForgeUserAsync(db, profile, provider, ct);
+        else
+        {
+            userId = await UpsertUserAsync(db, profile, provider, ct);
+            effectiveRole = await GetOrCreateAppRoleAsync(db, userId, appId, role, ct);
+        }
 
         var loginCode = RandomToken(48);
         await using var ticket = new NpgsqlCommand("""
-            insert into auth_login_tickets(code,user_id,app_id,role,expires_at_utc)
-            values(@code,@user,@app,@role,@expires)
+            insert into auth_login_tickets(code,user_id,app_id,role,expires_at_utc,app_state,app_challenge)
+            values(@code,@user,@app,@role,@expires,@appState,@appChallenge)
             """, db);
         ticket.Parameters.AddWithValue("code", loginCode);
         ticket.Parameters.AddWithValue("user", userId);
         ticket.Parameters.AddWithValue("app", appId);
         ticket.Parameters.AddWithValue("role", effectiveRole);
         ticket.Parameters.AddWithValue("expires", DateTimeOffset.UtcNow.AddMinutes(2));
+        ticket.Parameters.AddWithValue("appState", NpgsqlDbType.Varchar, (object?)appState ?? DBNull.Value);
+        ticket.Parameters.AddWithValue("appChallenge", NpgsqlDbType.Varchar, (object?)appChallenge ?? DBNull.Value);
         await ticket.ExecuteNonQueryAsync(ct);
 
-        return AppendQuery(redirectUri, "auth_code", loginCode);
+        var result = AppendQuery(redirectUri, "auth_code", loginCode);
+        return isAssetForge ? AppendQuery(result, "app_state", appState!) : result;
     }
 
-    public async Task<AuthTokenResponse> ExchangeCodeAsync(string code, bool replaceOldest, string? userAgent, string? ipAddress, CancellationToken ct)
+    public async Task<AuthTokenResponse> ExchangeCodeAsync(string code, bool replaceOldest, string? userAgent, string? ipAddress, CancellationToken ct,
+        string? expectedAppId = null, string? appState = null, string? appVerifier = null)
     {
         await using var db = CreateConnection();
         await db.OpenAsync(ct);
+        await using var tx = await db.BeginTransactionAsync(ct);
 
         await using var ticket = new NpgsqlCommand("""
-            select user_id,app_id,role
+            select user_id,app_id,role,app_state,app_challenge
             from auth_login_tickets
-            where code=@code and expires_at_utc > now() and consumed_at_utc is null
-            """, db);
+            where code=@code and expires_at_utc > clock_timestamp() and consumed_at_utc is null
+            for update
+            """, db, tx);
         ticket.Parameters.AddWithValue("code", code);
         await using var reader = await ticket.ExecuteReaderAsync(ct);
         if (!await reader.ReadAsync(ct))
@@ -143,9 +171,19 @@ public sealed class AuthService
         var userId = reader.GetGuid(0);
         var appId = reader.GetString(1);
         var role = reader.GetString(2);
+        var ticketState = reader.IsDBNull(3) ? null : reader.GetString(3);
+        var ticketChallenge = reader.IsDBNull(4) ? null : reader.GetString(4);
         await reader.CloseAsync();
+        AssetForgeOAuth.ValidateExchange(appId, ticketState, ticketChallenge, expectedAppId, appState, appVerifier, replaceOldest);
 
-        var activeCount = await ActiveSessionCountAsync(db, userId, ct);
+        await using var userLock = new NpgsqlCommand("select 1 from auth_users where id=@id for update", db, tx);
+        userLock.Parameters.AddWithValue("id", userId);
+        await userLock.ExecuteScalarAsync(ct);
+
+        if (AssetForgeOAuth.IsApp(appId))
+            role = await CurrentAssetForgeRoleAsync(db, userId, tx, ct);
+
+        var activeCount = await ActiveSessionCountAsync(db, userId, ct, tx);
         if (activeCount >= 3)
         {
             if (!replaceOldest)
@@ -158,12 +196,12 @@ public sealed class AuthService
                     where user_id=@user and revoked_at_utc is null and expires_at_utc > now()
                     order by last_used_at_utc asc limit 1
                 )
-                """, db);
+                """, db, tx);
             revoke.Parameters.AddWithValue("user", userId);
             await revoke.ExecuteNonQueryAsync(ct);
         }
 
-        await using var consume = new NpgsqlCommand("update auth_login_tickets set consumed_at_utc=now() where code=@code", db);
+        await using var consume = new NpgsqlCommand("update auth_login_tickets set consumed_at_utc=now() where code=@code", db, tx);
         consume.Parameters.AddWithValue("code", code);
         await consume.ExecuteNonQueryAsync(ct);
 
@@ -173,7 +211,7 @@ public sealed class AuthService
         await using var insert = new NpgsqlCommand("""
             insert into auth_sessions(id,user_id,app_id,role,refresh_token_hash,expires_at_utc,user_agent,ip_address)
             values(@id,@user,@app,@role,@hash,@expires,@ua,@ip)
-            """, db);
+            """, db, tx);
         insert.Parameters.AddWithValue("id", sessionId);
         insert.Parameters.AddWithValue("user", userId);
         insert.Parameters.AddWithValue("app", appId);
@@ -184,7 +222,9 @@ public sealed class AuthService
         insert.Parameters.AddWithValue("ip", (object?)ipAddress ?? DBNull.Value);
         await insert.ExecuteNonQueryAsync(ct);
 
-        return await CreateTokenResponseAsync(db, userId, appId, role, sessionId, refreshToken, ct);
+        var response = await CreateTokenResponseAsync(db, userId, appId, role, sessionId, refreshToken, ct, tx);
+        await tx.CommitAsync(ct);
+        return response;
     }
 
     public async Task<AuthTokenResponse> RegisterWithPasswordAsync(
@@ -198,6 +238,7 @@ public sealed class AuthService
         string? ipAddress,
         CancellationToken ct)
     {
+        DisallowAssetForgePassword(appId, email);
         ValidateAppRole(role);
         if (string.IsNullOrWhiteSpace(appId))
             throw new AuthException("invalid_app", "Application id is required.", 400);
@@ -261,6 +302,7 @@ public sealed class AuthService
         string? ipAddress,
         CancellationToken ct)
     {
+        DisallowAssetForgePassword(appId, email);
         if (string.IsNullOrWhiteSpace(appId))
             throw new AuthException("invalid_app", "Application id is required.", 400);
 
@@ -323,15 +365,20 @@ public sealed class AuthService
         var role = reader.GetString(3);
         await reader.CloseAsync();
 
+        if (AssetForgeOAuth.IsApp(appId))
+            role = await CurrentAssetForgeRoleAsync(db, userId, null, ct);
+
         var nextRefresh = RandomToken(64);
         await using var rotate = new NpgsqlCommand("""
             update auth_sessions
             set refresh_token_hash=@next,last_used_at_utc=now()
-            where id=@id
+            where id=@id and refresh_token_hash=@hash and revoked_at_utc is null and expires_at_utc > clock_timestamp()
             """, db);
         rotate.Parameters.AddWithValue("next", Hash(nextRefresh));
         rotate.Parameters.AddWithValue("id", sessionId);
-        await rotate.ExecuteNonQueryAsync(ct);
+        rotate.Parameters.AddWithValue("hash", Hash(refreshToken));
+        if (await rotate.ExecuteNonQueryAsync(ct) != 1)
+            throw new AuthException("invalid_refresh_token", "Refresh token is invalid or expired.", 401);
 
         return await CreateTokenResponseAsync(db, userId, appId, role, sessionId, nextRefresh, ct);
     }
@@ -491,15 +538,17 @@ public sealed class AuthService
             throw new AuthException("weak_password", "Password must be at least 8 characters and contain at least one letter and one number.", 400);
     }
 
-    private async Task<int> ActiveSessionCountAsync(NpgsqlConnection db, Guid userId, CancellationToken ct)
+    private async Task<int> ActiveSessionCountAsync(NpgsqlConnection db, Guid userId, CancellationToken ct, NpgsqlTransaction? tx = null)
     {
-        await using var command = new NpgsqlCommand("select count(*) from auth_sessions where user_id=@user and revoked_at_utc is null and expires_at_utc > now()", db);
+        await using var command = new NpgsqlCommand("select count(*) from auth_sessions where user_id=@user and revoked_at_utc is null and expires_at_utc > now()", db, tx);
         command.Parameters.AddWithValue("user", userId);
         return Convert.ToInt32(await command.ExecuteScalarAsync(ct));
     }
 
     private async Task<Guid> UpsertUserAsync(NpgsqlConnection db, Profile profile, string provider, CancellationToken ct)
     {
+        if (AssetForgeOAuth.IsInternalEmail(profile.Email) || profile.Email is null)
+            throw new AuthException("oauth_profile_invalid", "OAuth profile is invalid.", 400);
         await using var command = new NpgsqlCommand("""
             insert into auth_users(id,email,display_name,avatar_url)
             values(@id,@email,@name,@avatar)
@@ -526,13 +575,16 @@ public sealed class AuthService
         return userId;
     }
 
-    private async Task<AuthTokenResponse> CreateTokenResponseAsync(NpgsqlConnection db, Guid userId, string appId, string role, Guid sessionId, string refreshToken, CancellationToken ct)
+    private async Task<AuthTokenResponse> CreateTokenResponseAsync(NpgsqlConnection db, Guid userId, string appId, string role, Guid sessionId, string refreshToken, CancellationToken ct, NpgsqlTransaction? tx = null)
     {
-        await using var command = new NpgsqlCommand("select email,display_name,avatar_url from auth_users where id=@id", db);
+        var query = AssetForgeOAuth.IsApp(appId)
+            ? "select af.provider_email,u.display_name,u.avatar_url from auth_users u join auth_assetforge_identities af on u.id=af.user_id where u.id=@id"
+            : "select email,display_name,avatar_url from auth_users where id=@id";
+        await using var command = new NpgsqlCommand(query, db, tx);
         command.Parameters.AddWithValue("id", userId);
         await using var reader = await command.ExecuteReaderAsync(ct);
         if (!await reader.ReadAsync(ct)) throw new AuthException("user_not_found", "User not found.", 401);
-        var email = reader.GetString(0);
+        var email = reader.IsDBNull(0) ? null : reader.GetString(0);
         var name = reader.IsDBNull(1) ? null : reader.GetString(1);
         var avatar = reader.IsDBNull(2) ? null : reader.GetString(2);
         await reader.CloseAsync();
@@ -545,7 +597,7 @@ public sealed class AuthService
         var claims = new[]
         {
             new Claim(JwtRegisteredClaimNames.Sub, userId.ToString()),
-            new Claim(JwtRegisteredClaimNames.Email, email),
+            new Claim(JwtRegisteredClaimNames.Email, email ?? string.Empty),
             new Claim("name", name ?? string.Empty),
             new Claim("app", appId),
             new Claim("role", role),
@@ -594,7 +646,7 @@ public sealed class AuthService
             ?? throw new AuthException("oauth_token_missing", "The OAuth provider did not return an access token.", 502);
     }
 
-    private async Task<Profile> GetProfileAsync(string provider, string accessToken, CancellationToken ct)
+    private async Task<Profile> GetProfileAsync(string provider, string accessToken, CancellationToken ct, bool emailRequired = true)
     {
         var endpoint = provider.ToLowerInvariant() == "google"
             ? "https://openidconnect.googleapis.com/v1/userinfo"
@@ -609,10 +661,12 @@ public sealed class AuthService
 
         using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
         var root = json.RootElement;
-        var subject = root.GetProperty("sub").GetString()
-            ?? throw new AuthException("oauth_profile_invalid", "OAuth profile is missing a subject.", 502);
+        var subject = root.TryGetProperty("sub", out var rawSubject) && rawSubject.ValueKind == JsonValueKind.String
+            ? rawSubject.GetString() : null;
+        if (string.IsNullOrWhiteSpace(subject) || subject.Length > 320)
+            throw new AuthException("oauth_profile_invalid", "OAuth profile is missing a valid subject.", 502);
         var email = root.TryGetProperty("email", out var emailValue) ? emailValue.GetString() : null;
-        if (string.IsNullOrWhiteSpace(email))
+        if (emailRequired && string.IsNullOrWhiteSpace(email))
             throw new AuthException("oauth_email_required", "Your OAuth account did not provide an email address.", 400);
 
         var name = root.TryGetProperty("name", out var nameValue) ? nameValue.GetString() : null;
@@ -632,8 +686,90 @@ public sealed class AuthService
             throw new AuthException("invalid_app", "Application id is required.", 400);
 
         var allowed = _configuration.GetSection("Auth:AllowedRedirectUris").Get<string[]>() ?? [];
-        if (!allowed.Contains(redirectUri, StringComparer.Ordinal))
+        var assetForgeCallbacks = _configuration.GetSection("Auth:AssetForge:AllowedRedirectUris").Get<string[]>() ?? [];
+        if (assetForgeCallbacks.Contains(redirectUri, StringComparer.Ordinal) || !allowed.Contains(redirectUri, StringComparer.Ordinal))
             throw new AuthException("invalid_redirect_uri", "The redirect URI is not registered.", 400);
+    }
+
+    private void ValidateAssetForgeStart(string appId, string role, string redirectUri, string? state, string? challenge)
+    {
+        var callbacks = _configuration.GetSection("Auth:AssetForge:AllowedRedirectUris").Get<string[]>() ?? [];
+        AssetForgeOAuth.ValidateStart(appId, role, redirectUri, state, challenge, callbacks);
+    }
+
+    private static void DisallowAssetForgePassword(string appId, string? email)
+    {
+        if (AssetForgeOAuth.IsApp(appId) || AssetForgeOAuth.IsInternalEmail(email))
+            throw new AuthException("invalid_app", "Password sign-in is not enabled for this application.", 400);
+    }
+
+    private static async Task<string> CurrentAssetForgeRoleAsync(NpgsqlConnection db, Guid userId, NpgsqlTransaction? tx, CancellationToken ct)
+    {
+        await using var cmd = new NpgsqlCommand("select role from auth_user_roles where user_id=@user and app_id=@app", db, tx);
+        cmd.Parameters.AddWithValue("user", userId);
+        cmd.Parameters.AddWithValue("app", AssetForgeOAuth.AppId);
+        return AssetForgeOAuth.ResolveStoredRole(await cmd.ExecuteScalarAsync(ct) as string);
+    }
+
+    private static async Task<(Guid UserId, string Role)> GetAssetForgeUserAsync(
+        NpgsqlConnection db, Profile profile, string provider, CancellationToken ct)
+    {
+        await using var tx = await db.BeginTransactionAsync(ct);
+        await using (var mutex = new NpgsqlCommand("select pg_advisory_xact_lock(hashtextextended(@key,0))", db, tx))
+        {
+            mutex.Parameters.AddWithValue("key", AssetForgeOAuth.AppId + ":" + provider + ":" + profile.Subject);
+            await mutex.ExecuteScalarAsync(ct);
+        }
+
+        await using var lookup = new NpgsqlCommand("""
+            select user_id from auth_assetforge_identities where provider=@provider and provider_subject=@subject
+            """, db, tx);
+        lookup.Parameters.AddWithValue("provider", provider);
+        lookup.Parameters.AddWithValue("subject", profile.Subject);
+        var known = await lookup.ExecuteScalarAsync(ct);
+        Guid id;
+        var contact = string.IsNullOrWhiteSpace(profile.Email) || profile.Email.Length > 320 ? null : profile.Email;
+        if (known is Guid existing)
+        {
+            id = existing;
+            // Contact metadata may change. The immutable provider subject, not the email, owns this user.
+            await using var update = new NpgsqlCommand("update auth_assetforge_identities set provider_email=@email where user_id=@user", db, tx);
+            update.Parameters.AddWithValue("email", NpgsqlDbType.Varchar, (object?)contact ?? DBNull.Value);
+            update.Parameters.AddWithValue("user", id);
+            await update.ExecuteNonQueryAsync(ct);
+        }
+        else
+        {
+            id = Guid.NewGuid();
+            await using var user = new NpgsqlCommand("insert into auth_users(id,email,display_name) values(@id,@email,@name)", db, tx);
+            user.Parameters.AddWithValue("id", id);
+            user.Parameters.AddWithValue("email", $"{id:N}{AssetForgeOAuth.InternalEmailSuffix}");
+            user.Parameters.AddWithValue("name", NpgsqlDbType.Varchar,
+                profile.Name is null ? DBNull.Value : (object)profile.Name[..Math.Min(profile.Name.Length, 200)]);
+            await user.ExecuteNonQueryAsync(ct);
+
+            await using var identity = new NpgsqlCommand("""
+                insert into auth_assetforge_identities(provider,provider_subject,user_id,provider_email)
+                values(@provider,@subject,@user,@email)
+                """, db, tx);
+            identity.Parameters.AddWithValue("provider", provider);
+            identity.Parameters.AddWithValue("subject", profile.Subject);
+            identity.Parameters.AddWithValue("user", id);
+            identity.Parameters.AddWithValue("email", NpgsqlDbType.Varchar, (object?)contact ?? DBNull.Value);
+            await identity.ExecuteNonQueryAsync(ct);
+
+            await using var grant = new NpgsqlCommand("""
+                insert into auth_user_roles(user_id,app_id,role) values(@user,@app,@role)
+                """, db, tx);
+            grant.Parameters.AddWithValue("user", id);
+            grant.Parameters.AddWithValue("app", AssetForgeOAuth.AppId);
+            grant.Parameters.AddWithValue("role", AssetForgeOAuth.Buyer);
+            await grant.ExecuteNonQueryAsync(ct);
+        }
+
+        var role = await CurrentAssetForgeRoleAsync(db, id, tx, ct);
+        await tx.CommitAsync(ct);
+        return (id, role);
     }
 
     private static string ProviderName(string provider) =>
@@ -654,7 +790,7 @@ public sealed class AuthService
     private static InvalidOperationException Missing(string key) =>
         new($"Required configuration '{key}' is missing.");
 
-    private sealed record Profile(string Subject, string Email, string? Name, string? AvatarUrl);
+    private sealed record Profile(string Subject, string? Email, string? Name, string? AvatarUrl);
 }
 
 public sealed record AuthTokenResponse(
