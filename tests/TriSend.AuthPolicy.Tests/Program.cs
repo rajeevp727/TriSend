@@ -3,6 +3,9 @@ using TriSend.Api.Services;
 
 var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
 {
+    ["Cors:AllowedOrigins:0"] = "http://localhost:5173",
+    ["Auth:Applications:sample:Origins:0"] = "https://sample.example.com",
+    ["Auth:Applications:other:Origins:0"] = "https://other.example.com",
     ["Auth:EmailOtp:AllowedApps:0"] = "bullioniq",
     ["Auth:AllowedRedirectUris:0"] = "https://legacy.example.com/",
     ["Auth:Applications:sample:DisplayName"] = "Sample App",
@@ -40,4 +43,9 @@ Reject(() => AuthApplicationPolicy.ValidateRedirect(configuration, "sample", "ht
 Reject(() => AuthApplicationPolicy.ValidateRedirect(configuration, "sample", "https://legacy.example.com/"), "invalid_redirect_uri");
 AuthApplicationPolicy.ValidateRole(configuration, "legacy", "JobSeeker"); passed++;
 AuthApplicationPolicy.ValidateRedirect(configuration, "legacy", "https://legacy.example.com/"); passed++;
+var origins = AuthApplicationPolicy.AllowedOrigins(configuration);
+Check(origins.ToHashSet().SetEquals(new[] { "http://localhost:5173", "https://other.example.com", "https://sample.example.com" }));
+var badOrigin = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["Auth:Applications:sample:Origins:0"] = "https://*.example.com" }).Build();
+try { AuthApplicationPolicy.AllowedOrigins(badOrigin); throw new Exception("Wildcard origin accepted."); }
+catch (InvalidOperationException) { passed++; }
 Console.WriteLine($"Auth application policy: {passed} checks passed.");

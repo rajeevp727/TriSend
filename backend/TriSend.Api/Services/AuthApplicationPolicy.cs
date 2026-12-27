@@ -49,6 +49,23 @@ public static class AuthApplicationPolicy
             throw new AuthException("invalid_role", "The role is not enabled for this application.", 400);
     }
 
+    public static string[] AllowedOrigins(IConfiguration configuration)
+    {
+        var legacy = configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? [];
+        var registered = configuration.GetSection("Auth:Applications").GetChildren()
+            .SelectMany(app => app.GetSection("Origins").Get<string[]>() ?? []);
+        var validated = registered.Select(origin =>
+        {
+            if (!Uri.TryCreate(origin, UriKind.Absolute, out var uri) ||
+                (uri.Scheme != Uri.UriSchemeHttps && !(uri.Scheme == Uri.UriSchemeHttp && uri.IsLoopback)) ||
+                !string.Equals(origin, uri.GetLeftPart(UriPartial.Authority), StringComparison.Ordinal) ||
+                !string.IsNullOrEmpty(uri.UserInfo) || origin.Contains('*'))
+                throw new InvalidOperationException("Authentication frontend origins must be explicit HTTPS origins or HTTP loopback origins.");
+            return origin;
+        });
+        return legacy.Concat(validated).Distinct(StringComparer.Ordinal).ToArray();
+    }
+
     public static void ValidateRedirect(IConfiguration configuration, string appId, string redirectUri)
     {
         var app = Find(configuration, appId);

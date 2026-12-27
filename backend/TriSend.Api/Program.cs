@@ -27,7 +27,7 @@ CopyKeyVaultAlias(builder.Configuration, "PublicBaseUrl", "Auth:PublicBaseUrl");
 
 builder.Services.AddControllers();
 
-var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? [];
+var allowedOrigins = AuthApplicationPolicy.AllowedOrigins(builder.Configuration);
 if (builder.Environment.IsProduction() && allowedOrigins.Length == 0)
 {
     throw new InvalidOperationException("Cors:AllowedOrigins must contain the exact frontend origins in Production. Wildcard CORS is not permitted.");
@@ -81,7 +81,9 @@ app.MapGet("/health/auth-config", (IConfiguration configuration) =>
     {
         status = "ok",
         productionRedirectUriRegistered = allowedRedirectUris.Contains(productionRedirectUri, StringComparer.Ordinal),
-        registeredRedirectUriCount = allowedRedirectUris.Length,
+        registeredRedirectUriCount = allowedRedirectUris.Concat(configuration.GetSection("Auth:Applications").GetChildren().SelectMany(app => app.GetSection("RedirectUris").Get<string[]>() ?? [])).Distinct(StringComparer.Ordinal).Count(),
+        registeredApplicationCount = configuration.GetSection("Auth:Applications").GetChildren().Count(),
+        emailOtpHashPepperConfigured = (configuration["Auth:EmailOtp:HashPepper"]?.Length ?? 0) >= 32,
         publicBaseUrlConfigured = !string.IsNullOrWhiteSpace(configuration["Auth:PublicBaseUrl"]),
         googleClientIdConfigured = !string.IsNullOrWhiteSpace(configuration["Auth:Google:ClientId"]),
         googleClientSecretConfigured = !string.IsNullOrWhiteSpace(configuration["Auth:Google:ClientSecret"]),

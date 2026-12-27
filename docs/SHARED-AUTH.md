@@ -22,8 +22,9 @@ Register its exact ID in Auth:Applications. For example, these are Render enviro
 | Auth__Applications__bullioniq__DefaultRole | BullionIQ |
 | Auth__Applications__bullioniq__PublicRoles__0 | BullionIQ |
 | Auth__Applications__bullioniq__RedirectUris__0 | https://zealous-glacier-0da209200.4.azurestaticapps.net/ |
+| Auth__Applications__bullioniq__Origins__0 | https://zealous-glacier-0da209200.4.azurestaticapps.net |
 
-Append the exact frontend origin (no trailing slash) to Cors__AllowedOrigins__N using the next unused index. Never replace other apps' origin entries. Only configure self-registration roles; privileged roles must not be public. The OTP default role must be in PublicRoles, and cannot be selected by the caller. Existing stored roles are preserved and used when issuing tickets. For configured apps, OAuth redirect and requested roles are checked against app-specific lists.
+The public BullionIQ registration is included in appsettings.json. Supply equivalent app-specific settings for additional applications in the existing hosting environment. Registered origins augment the legacy Cors:AllowedOrigins list, not replace it. Never replace other apps' origin entries. Only configure self-registration roles; privileged roles must not be public. The OTP default role must be in PublicRoles, and cannot be selected by the caller. Existing stored roles are preserved and used when issuing tickets. For configured apps, OAuth redirect and requested roles are checked against app-specific lists.
 
 Legacy applications continue to use the existing global roles and redirect URI configuration until explicitly migrated. Legacy BullionIQ OTP continues to work when explicitly enabled in Auth:EmailOtp:AllowedApps. Other OTP applications must register explicit settings rather than inheriting BullionIQ branding or its role.
 
