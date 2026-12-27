@@ -5,6 +5,7 @@ on:
     branches: [main, upgrade/net10]
     paths:
       - 'backend/**'
+      - 'tests/**'
       - 'shared/**'
       - 'workers/**'
       - 'sdk/dotnet/**'
@@ -13,6 +14,7 @@ on:
     branches: [main]
     paths:
       - 'backend/**'
+      - 'tests/**'
       - 'shared/**'
       - 'workers/**'
       - 'sdk/dotnet/**'
@@ -34,3 +36,5 @@ jobs:
 
       - run: dotnet restore sdk/dotnet/TriSend.Client/TriSend.Client.csproj
       - run: dotnet build sdk/dotnet/TriSend.Client/TriSend.Client.csproj --configuration Release --no-restore
+
+      - run: dotnet run --project tests/TriSend.AuthPolicy.Tests/TriSend.AuthPolicy.Tests.csproj --configuration Release
