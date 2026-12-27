@@ -80,7 +80,10 @@ public sealed class AccountDataController(IConfiguration config, GitHubAccountSt
             }
             if (Request.ContentType?.Split(';')[0].Trim().Equals("application/json", StringComparison.OrdinalIgnoreCase) != true)
                 return Reply(415, "JSON required.");
-            using var body = await JsonDocument.ParseAsync(Request.Body, new JsonDocumentOptions { MaxDepth=32 }, ct);
+            JsonDocument body;
+            try { body=await JsonDocument.ParseAsync(Request.Body, new JsonDocumentOptions { MaxDepth=32 }, ct); }
+            catch (JsonException) { return Reply(400, "Invalid account JSON."); }
+            using var ownedBody=body;
             var root = body.RootElement;
             if (!GitHubAccountStore.Exact(root,"expectedRevision","document")) return Reply(400, "Invalid account write.");
             var revision = root.GetProperty("expectedRevision");
@@ -91,7 +94,6 @@ public sealed class AccountDataController(IConfiguration config, GitHubAccountSt
             return Ok(new { revision=saved.Revision, document=saved.Document });
         }
         catch (GitHubAccountStore.InvalidDocument) { return Reply(400, "Invalid or oversized account JSON. No changes saved."); }
-        catch (JsonException) { return Reply(400, "Invalid account JSON."); }
         catch (GitHubAccountStore.Conflict) { return Reply(409, "Account changed on another device. Refresh before retrying."); }
         catch { return Reply(503, "Private storage unavailable or write confirmation uncertain. Refresh before retrying."); }
     }
