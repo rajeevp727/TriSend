@@ -7,15 +7,17 @@ using System.Text.RegularExpressions;
 
 namespace TriSend.Api.Services;
 
-// Private GitHub is a low-volume encrypted document store, not a relational database.
+// GitHub stores only authenticated ciphertext on an isolated data-only branch.
+// Public ciphertext is an explicit operator opt-in, never actual private read access.
 // No caller chooses the repository, branch, file path or account identifier.
 public sealed class GitHubAccountStore(IConfiguration config, HttpClient http)
 {
     public const int MaximumDocumentBytes = 700_000;
     const string Format = "trisend-account-gcm-v1";
-    const string Marker = "{\"format\":\"trisend-private-account-store-v1\"}";
-    const string Repo = "rajeevp727/BullionIQ-Private-Data";
-    const string Branch = "main";
+    const string StoreFormat = "bullioniq-encrypted-account-store-v1";
+    const string Repo = "rajeevp727/BullionIQ";
+    const string Branch = "account-data";
+    const string FilePath = "storage/accounts.json";
     const string Prefix = "https://api.github.com/repos/" + Repo;
     const int MaximumResponseBytes = 2_000_000;
     public sealed record Snapshot(string Revision, JsonElement Document, string BlobSha);
@@ -52,9 +54,9 @@ public sealed class GitHubAccountStore(IConfiguration config, HttpClient http)
         CryptographicOperations.ZeroMemory(s.PathKey);
         foreach (var key in s.Keys.Values) CryptographicOperations.ZeroMemory(key);
     }
-    static string Path(Settings s, Guid user) => "accounts/" +
-        Convert.ToHexString(HMACSHA256.HashData(s.PathKey, Encoding.UTF8.GetBytes("bullioniq:" + user.ToString("D")))).ToLowerInvariant() + ".json";
-    static byte[] Aad(Settings s, string path, string keyId) => Encoding.UTF8.GetBytes($"{Format}:{s.RepoId}:{path}:{keyId}");
+    static string Path(Settings s, Guid user) =>
+        Convert.ToHexString(HMACSHA256.HashData(s.PathKey, Encoding.UTF8.GetBytes("bullioniq:" + user.ToString("D")))).ToLowerInvariant();
+    static byte[] Aad(Settings s, string path, string keyId) => Encoding.UTF8.GetBytes($"{Format}:{s.RepoId}:{Branch}:{FilePath}:{path}:{keyId}");
     static byte[] Derived(Settings s, string path, string keyId) => HKDF.DeriveKey(HashAlgorithmName.SHA256,
         s.Keys[keyId], 32, Encoding.UTF8.GetBytes(Format), Aad(s, path, keyId));
     static string BlobSha(byte[] bytes)
@@ -98,32 +100,55 @@ public sealed class GitHubAccountStore(IConfiguration config, HttpClient http)
             throw new InvalidOperationException("Storage unavailable");
         return (bytes, sha!);
     }
+    static bool DirectoryEntry(JsonElement entries,string path,string type)
+    {
+        if(entries.ValueKind!=JsonValueKind.Array||entries.GetArrayLength()!=1)return false;
+        var entry=entries[0];
+        return entry.GetProperty("path").GetString()==path&&entry.GetProperty("type").GetString()==type;
+    }
     async Task VerifyRepository(Settings s, CancellationToken ct)
     {
         var (status, repo) = await Send(s, HttpMethod.Get, "", null, ct);
         if (status != 200 || repo.GetProperty("id").GetInt64() != s.RepoId || repo.GetProperty("full_name").GetString() != Repo ||
-            !repo.GetProperty("private").GetBoolean() || repo.GetProperty("visibility").GetString() != "private" ||
-            repo.GetProperty("default_branch").GetString() != Branch || repo.GetProperty("archived").GetBoolean() ||
+            repo.GetProperty("default_branch").GetString() != "main" || repo.GetProperty("archived").GetBoolean() ||
             repo.GetProperty("fork").GetBoolean())
             throw new InvalidOperationException("Storage unavailable");
-        var (markerStatus, marker) = await Send(s, HttpMethod.Get, "/contents/storage.json?ref=" + Branch, null, ct);
-        if (markerStatus != 200 || Encoding.UTF8.GetString(File(marker, "storage.json").Bytes).Trim() != Marker)
+        var visibility=repo.GetProperty("visibility").GetString();
+        var isPrivate=repo.GetProperty("private").GetBoolean();
+        // A public repo cannot hide ciphertext. Never allow it by default.
+        if(!(isPrivate&&visibility=="private")&&
+           !(!isPrivate&&visibility=="public"&&config.GetValue<bool>("AccountStore:AllowPublicCiphertext")))
             throw new InvalidOperationException("Storage unavailable");
+        var (rootStatus, root) = await Send(s,HttpMethod.Get,"/contents?ref="+Branch,null,ct);
+        var (directoryStatus, directory) = await Send(s,HttpMethod.Get,"/contents/storage?ref="+Branch,null,ct);
+        if(rootStatus!=200||!DirectoryEntry(root,"storage","dir")||directoryStatus!=200||!DirectoryEntry(directory,FilePath,"file"))
+            throw new InvalidOperationException("Storage branch must contain only the account JSON");
     }
-    async Task<Snapshot?> ReadCore(Settings s, Guid user, string path, CancellationToken ct)
+    sealed record FileState(Dictionary<string,JsonElement> Accounts,string Sha);
+    async Task<FileState> ReadFile(Settings s,CancellationToken ct)
     {
-        var (status, result) = await Send(s, HttpMethod.Get, "/contents/" + path + "?ref=" + Branch, null, ct);
-        if (status == 404)
+        var (status,result)=await Send(s,HttpMethod.Get,"/contents/"+FilePath+"?ref="+Branch,null,ct);
+        if(status!=200)throw new InvalidOperationException("Storage unavailable");
+        var (bytes,sha)=File(result,FilePath);
+        using var json=JsonDocument.Parse(bytes);
+        var root=json.RootElement;
+        if(!Exact(root,"format","accounts")||root.GetProperty("format").GetString()!=StoreFormat||
+            root.GetProperty("accounts").ValueKind!=JsonValueKind.Object)throw new InvalidOperationException("Storage unavailable");
+        var accounts=new Dictionary<string,JsonElement>(StringComparer.Ordinal);
+        foreach(var entry in root.GetProperty("accounts").EnumerateObject())
         {
-            // A previously deleted file is never mistaken for a new account.
-            var (historyStatus, history) = await Send(s, HttpMethod.Get, "/commits?sha=" + Branch + "&per_page=1&path=" + Uri.EscapeDataString(path), null, ct);
-            if (historyStatus != 200 || history.ValueKind != JsonValueKind.Array || history.GetArrayLength() != 0)
-                throw new InvalidOperationException("Storage unavailable");
-            return null;
+            var e=entry.Value;
+            if(!Regex.IsMatch(entry.Name,"^[a-f0-9]{64}$")||!Exact(e,"format","keyId","nonce","tag","ciphertext")||
+                e.GetProperty("format").GetString()!=Format||!Regex.IsMatch(e.GetProperty("keyId").GetString()??"","^[a-zA-Z0-9_-]{1,64}$")||e.GetProperty("nonce").GetBytesFromBase64().Length!=12||
+                e.GetProperty("tag").GetBytesFromBase64().Length!=16||e.GetProperty("ciphertext").GetBytesFromBase64().Length==0||
+                !accounts.TryAdd(entry.Name,e.Clone()))throw new InvalidOperationException("Storage unavailable");
         }
-        if (status != 200) throw new InvalidOperationException("Storage unavailable");
-        var (bytes, sha) = File(result, path);
-        try { return Decrypt(s, user, path, bytes, sha); }
+        return new(accounts,sha);
+    }
+    static Snapshot? ReadCore(Settings s,Guid user,string path,FileState file)
+    {
+        if(!file.Accounts.TryGetValue(path,out var entry))return null;
+        try { return Decrypt(s,user,path,JsonSerializer.SerializeToUtf8Bytes(entry),file.Sha); }
         catch { throw new InvalidOperationException("Storage unavailable"); }
     }
     static byte[] Encrypt(Settings s, string path, string revision, JsonElement document)
@@ -168,7 +193,7 @@ public sealed class GitHubAccountStore(IConfiguration config, HttpClient http)
     public async Task<Snapshot?> Read(Guid user, CancellationToken ct)
     {
         var s = ReadSettings();
-        try { await VerifyRepository(s, ct); return await ReadCore(s, user, Path(s, user), ct); }
+        try { await VerifyRepository(s, ct); return ReadCore(s,user,Path(s,user),await ReadFile(s,ct)); }
         finally { Clear(s); }
     }
     public async Task<Snapshot> Write(Guid user, string? expected, JsonElement document, CancellationToken ct)
@@ -179,23 +204,27 @@ public sealed class GitHubAccountStore(IConfiguration config, HttpClient http)
         try
         {
             await VerifyRepository(s, ct);
-            var path = Path(s, user);
-            var current = await ReadCore(s, user, path, ct);
-            if (current?.Revision != expected) throw new Conflict();
-            var revision = Guid.NewGuid().ToString("D");
-            var bytes = Encrypt(s, path, revision, document);
-            if (bytes.Length > 1_000_000) throw new InvalidDocument();
-            var sha = BlobSha(bytes);
-            var verified = Decrypt(s, user, path, bytes, sha);
-            if (verified.Revision != revision || !JsonElement.DeepEquals(verified.Document, document)) throw new InvalidOperationException("Storage unavailable");
-            var body = new Dictionary<string, string>
+            var path=Path(s,user);
+            var file=await ReadFile(s,ct);
+            var current=ReadCore(s,user,path,file);
+            if(current?.Revision!=expected)throw new Conflict();
+            var revision=Guid.NewGuid().ToString("D");
+            var bytes=Encrypt(s,path,revision,document);
+            var verified=Decrypt(s,user,path,bytes,file.Sha);
+            if(verified.Revision!=revision||!JsonElement.DeepEquals(verified.Document,document))throw new InvalidOperationException("Storage unavailable");
+            using(var envelope=JsonDocument.Parse(bytes))file.Accounts[path]=envelope.RootElement.Clone();
+            var aggregate=JsonSerializer.SerializeToUtf8Bytes(new { format=StoreFormat,accounts=file.Accounts });
+            if(aggregate.Length>1_000_000)throw new InvalidDocument();
+            var sha=BlobSha(aggregate);
+            var body=new Dictionary<string,string>
             {
-                ["message"] = "Update encrypted account", ["branch"] = Branch, ["content"] = Convert.ToBase64String(bytes)
+                ["message"]="Update encrypted account JSON",["branch"]=Branch,["content"]=Convert.ToBase64String(aggregate),["sha"]=file.Sha
             };
-            if (current is not null) body["sha"] = current.BlobSha;
-            var (status, response) = await Send(s, HttpMethod.Put, "/contents/" + path, body, ct);
-            if (status == 409) throw new Conflict();
-            if (status is not (200 or 201) || response.GetProperty("content").GetProperty("sha").GetString() != sha)
+            // Compare the whole-file Git blob SHA, so concurrent changes to
+            // any account cannot replace another account's committed envelope.
+            var (status,response)=await Send(s,HttpMethod.Put,"/contents/"+FilePath,body,ct);
+            if(status==409)throw new Conflict();
+            if(status!=200||response.GetProperty("content").GetProperty("sha").GetString()!=sha)
                 throw new InvalidOperationException("Storage confirmation unavailable");
             return verified;
         }
