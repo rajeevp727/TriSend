@@ -49,3 +49,5 @@ var badOrigin = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<
 try { AuthApplicationPolicy.AllowedOrigins(badOrigin); throw new Exception("Wildcard origin accepted."); }
 catch (InvalidOperationException) { passed++; }
 Console.WriteLine($"Auth application policy: {passed} checks passed.");
+
+await GitHubStoreTests.Run();

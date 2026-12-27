@@ -46,6 +46,9 @@ builder.Services.AddCors(options =>
 builder.Services.AddSingleton<MessageRepository>();
 builder.Services.AddSingleton<BrandedEmailTemplate>();
 builder.Services.AddSingleton<AuthService>();
+// Dedicated server-only GitHub connector; do not log authentication headers or account paths.
+builder.Services.AddSingleton(sp => new GitHubAccountStore(sp.GetRequiredService<IConfiguration>(),
+    new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(15) }));
 builder.Services.AddTransient<EmailOtpService>();
 
 builder.Services.AddHttpClient("Default", client =>
