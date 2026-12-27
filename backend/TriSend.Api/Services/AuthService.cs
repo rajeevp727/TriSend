@@ -28,7 +28,8 @@ public sealed class AuthService
     public async Task<string> CreateLoginUrlAsync(string provider, string appId, string role, string redirectUri, CancellationToken ct)
     {
         ValidateProvider(provider);
-        ValidateRedirect(appId, redirectUri);
+        AuthApplicationPolicy.ValidateRedirect(_configuration, appId, redirectUri);
+        AuthApplicationPolicy.ValidateRole(_configuration, appId, role);
 
         var state = RandomToken(48);
         var verifier = RandomToken(64);
@@ -198,7 +199,7 @@ public sealed class AuthService
         string? ipAddress,
         CancellationToken ct)
     {
-        ValidateAppRole(role);
+        AuthApplicationPolicy.ValidateRole(_configuration, appId, role);
         if (string.IsNullOrWhiteSpace(appId))
             throw new AuthException("invalid_app", "Application id is required.", 400);
 
@@ -447,7 +448,7 @@ public sealed class AuthService
         string requestedRole,
         CancellationToken ct)
     {
-        ValidateAppRole(requestedRole);
+        AuthApplicationPolicy.ValidateRole(_configuration, appId, requestedRole);
 
         await using var existing = new NpgsqlCommand("""
             select role from auth_user_roles where user_id=@user and app_id=@app
@@ -468,15 +469,6 @@ public sealed class AuthService
         insert.Parameters.AddWithValue("role", requestedRole);
         await insert.ExecuteNonQueryAsync(ct);
         return requestedRole;
-    }
-
-    private static void ValidateAppRole(string role)
-    {
-        if (role is not ("JobSeeker" or "Employer" or "Driver" or "Rider" or "BullionIQ"))
-            throw new AuthException(
-                "invalid_role",
-                "Supported roles are JobSeeker, Employer, Driver, Rider, and BullionIQ.",
-                400);
     }
 
     private static string NormalizeEmail(string email) =>
@@ -624,16 +616,6 @@ public sealed class AuthService
     {
         if (provider is not ("google" or "microsoft"))
             throw new AuthException("unsupported_provider", "Only Google and Microsoft are supported.", 400);
-    }
-
-    private void ValidateRedirect(string appId, string redirectUri)
-    {
-        if (string.IsNullOrWhiteSpace(appId))
-            throw new AuthException("invalid_app", "Application id is required.", 400);
-
-        var allowed = _configuration.GetSection("Auth:AllowedRedirectUris").Get<string[]>() ?? [];
-        if (!allowed.Contains(redirectUri, StringComparer.Ordinal))
-            throw new AuthException("invalid_redirect_uri", "The redirect URI is not registered.", 400);
     }
 
     private static string ProviderName(string provider) =>
